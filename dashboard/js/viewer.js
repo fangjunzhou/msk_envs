@@ -7,7 +7,7 @@ import {setupSky, setupLights, followShadow, setupAxes, setupLanes, setupCurve, 
 import {loadMeshGeometry, colliderGeometry, wrapSurfaceGeometry, groundTexture, GROUND_STYLES, DEFAULT_GROUND,
     GROUND_GRIDS, DEFAULT_GRID} from "./loader.js";
 import {MuscleTubes, MuscleLines, MuscleCapsules} from "./muscle.js";
-import {colorGradientCss, muscleValues} from "./muscle_style.js";
+import {colorGradientCss, muscleValues, valueColor} from "./muscle_style.js";
 
 const $ = id => document.getElementById(id);
 
@@ -31,7 +31,32 @@ const LAYOUTS = {
 class Viewer {
     constructor(container) {
         this.container = container;
-        this.renderer = new THREE.WebGLRenderer({antialias: true});
+        const canvas = document.createElement("canvas");
+        let creationError = "";
+        canvas.addEventListener("webglcontextcreationerror", e => { creationError = e.statusMessage; });
+        const context = canvas.getContext("webgl2", {antialias: true})
+            || canvas.getContext("webgl2", {antialias: false});
+        if (!context) {
+            this.sideView = canvas.getContext("2d");
+            if (!this.sideView) throw new Error("This browser cannot create a drawing canvas.");
+            container.appendChild(canvas);
+            for (const id of ["drawVisuals", "layout", "groundStyle"]) {
+                $(id).closest("details").hidden = true;
+            }
+            for (const id of ["muscleStyle", "drawTendons"]) $(id).closest("label").style.display = "none";
+            const diagnostic = document.createElement("details");
+            diagnostic.innerHTML = "<summary>Why 2D?</summary><p></p>";
+            diagnostic.querySelector("p").textContent = creationError ||
+                "The browser could not start WebGL 2. Check graphics acceleration and reload for the 3D view.";
+            diagnostic.style.overflowWrap = "anywhere";
+            $("sidePanel").appendChild(diagnostic);
+            this.setupUi();
+            new ResizeObserver(() => this.setFrame(this.frame, true)).observe(container);
+            const update = now => { this.tick(now); requestAnimationFrame(update); };
+            requestAnimationFrame(update);
+            return;
+        }
+        this.renderer = new THREE.WebGLRenderer({canvas, context, antialias: context.getContextAttributes().antialias});
         this.renderer.setPixelRatio(window.devicePixelRatio);
         this.renderer.shadowMap.enabled = true;
         this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -134,6 +159,13 @@ class Viewer {
     }
 
     build(anim) {
+        if (this.sideView) {
+            this.anim = anim;
+            this.applyMuscleFilter();
+            $("timeline").max = String(anim.frames.length - 1);
+            this.setFrame(0, true);
+            return;
+        }
         this.clearTrajectory();
         this.anim = anim;
         const world = new THREE.Group();
@@ -209,12 +241,47 @@ class Viewer {
     }
 
     // --- Per frame ---
+    // A side projection of the recorded muscle paths for browsers without WebGL 2.
+    drawSideView(frame) {
+        const ctx = this.sideView, points = frame.muscle_points;
+        const w = ctx.canvas.width = this.container.clientWidth;
+        const h = ctx.canvas.height = this.container.clientHeight;
+        const scale = Math.min(w / 3, h / 2.6);
+        ctx.fillStyle = "#edf4fa";
+        ctx.fillRect(0, 0, w, h);
+        ctx.translate(w / 2 - scale * frame.cam_pos[0], h / 2 + scale * frame.cam_pos[1]);
+        ctx.scale(scale, -scale);
+        ctx.fillStyle = "#d2e1d9";
+        ctx.fillRect(frame.cam_pos[0] - w / scale, -h / scale, 2 * w / scale, h / scale);
+        ctx.lineCap = "round";
+        ctx.lineWidth = 0.012 * Number($("muscleScale").value);
+        const values = this.muscleValues(frame);
+        let offset = 0;
+        this.anim.muscles.forEach((muscle, i) => {
+            if (this.muscleVisible && !this.muscleVisible[i]) {
+                offset += 3 * muscle.num_points;
+                return;
+            }
+            const color = valueColor(values[i]).map(x => Math.round(x * 255));
+            ctx.strokeStyle = "rgb(" + color.join(",") + ")";
+            ctx.beginPath();
+            for (let j = 0; j < muscle.num_points; ++j, offset += 3) {
+                ctx.lineTo(points[offset], points[offset + 1]);
+            }
+            ctx.stroke();
+        });
+    }
+
     setFrame(index, force = false) {
         if (!this.anim || !this.anim.frames.length) return;
         index = Math.max(0, Math.min(this.anim.frames.length - 1, index));
         if (index === this.frame && !force) return;
         this.frame = index;
         const frame = this.anim.frames[index];
+        $("timeline").value = String(index);
+        $("timeValue").textContent = `t = ${frame.time.toFixed(3)} s`;
+        $("frameValue").textContent = `${index} / ${this.anim.frames.length - 1}`;
+        if (this.sideView) return this.drawSideView(frame);
 
         const place = (obj, X) => {
             obj.position.set(X[0], X[1], X[2]);
@@ -241,10 +308,6 @@ class Viewer {
         };
         this.followTargets();
         followShadow(this.sun, this.targets.com);
-
-        $("timeline").value = String(index);
-        $("timeValue").textContent = `t = ${frame.time.toFixed(3)} s`;
-        $("frameValue").textContent = `${index} / ${this.anim.frames.length - 1}`;
     }
 
     muscleValues(frame) {
@@ -552,6 +615,7 @@ class Viewer {
             }
             this.setFrame(index);
         }
+        if (this.sideView) return;
         this.cameras.forEach(v => v.controls.update());
         if (this.pickPending) {
             this.pickPending = false;
@@ -572,34 +636,48 @@ class Viewer {
 
     // --- Loading ---
     async load(url, label) {
+        this.request?.abort();
+        const request = this.request = new AbortController();
         const status = $("loadingStatus");
         status.textContent = `Loading ${label}...`;
         status.style.display = "block";
         this.pause();
         try {
-            const response = await fetch(url);
+            const response = await fetch(url, {signal: request.signal});
             if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
             const anim = await response.json();
+            if (request !== this.request) return;
             this.build(anim);
             $("currentTrajectory").textContent = label;
             const info = [`${anim.frames.length} frames at ${anim.fps.toFixed(0)} Hz`, `${anim.muscles.length} muscles`];
             if (anim.wrap_surfaces?.length) info.push(`${anim.wrap_surfaces.length} wrap surfaces`);
             if (anim.source_version === 1) info.push("old format: no wrapping, tendons estimated");
+            if (this.sideView) info.push("2D muscle paths · WebGL 2 unavailable");
             $("trajectoryInfo").textContent = info.join(" · ");
             status.style.display = "none";
         } catch (err) {
+            if (request !== this.request) return;
             console.error(err);
             status.textContent = `Could not load ${label}: ${err.message}`;
         }
     }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
-    const start = () => {
-        const container = $("viewer");
-        if (!container) { setTimeout(start, 50); return; }  // NiceGUI may add the element after this script runs
-        window.mskViewer = new Viewer(container);
-        if (window.mskPendingLoad) window.mskViewer.load(...window.mskPendingLoad);
-    };
-    start();
-});
+async function start() {
+    const container = $("viewer");
+    if (!container) { setTimeout(start, 50); return; }  // NiceGUI mounts asynchronously.
+    try {
+        const viewer = window.mskViewer = new Viewer(container);
+        if (window.mskPendingLoad) return viewer.load(...window.mskPendingLoad);
+        const response = await fetch("/api/latest-trajectory", {cache: "no-store"});
+        if (!response.ok) throw new Error("Trajectory list returned " + response.status);
+        const path = await response.json();
+        if (viewer.request) return;  // A manual selection takes priority.
+        if (path) await viewer.load("/api/trajectory?path=" + encodeURIComponent(path), path);
+        else $("loadingStatus").textContent = "No recordings found. Check --traj-dir.";
+    } catch (err) {
+        $("loadingStatus").textContent = "Could not start viewer: " + err.message;
+        console.error(err);
+    }
+}
+start();

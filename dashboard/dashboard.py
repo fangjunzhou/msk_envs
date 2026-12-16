@@ -92,6 +92,13 @@ def _selected_base_path() -> Path:
     return TRAJ_DIR / selected_traj_dir if selected_traj_dir else TRAJ_DIR
 
 
+@app.get("/api/latest-trajectory")
+def latest_trajectory():
+    """Let each browser load a recording even before the menu socket connects."""
+    latest = max(_get_traj_files(TRAJ_DIR), key=lambda p: p.stat().st_mtime_ns, default=None)
+    return latest.relative_to(TRAJ_DIR).as_posix() if latest else None
+
+
 def locate_traj_dirs():
     traj_dir_options.clear()
     dirs = sorted(d.name for d in TRAJ_DIR.iterdir() if d.is_dir()) if TRAJ_DIR.is_dir() else []
@@ -137,7 +144,7 @@ app.add_static_files('/assets', DASHBOARD_DIR / 'assets')
 VIEWER_HTML = """
 <div id="viewerWrap">
   <div id="viewer"></div>
-  <div id="loadingStatus" class="overlay-status">Pick a trajectory above</div>
+  <div id="loadingStatus" class="overlay-status">Starting viewer…</div>
   <div id="muscleTooltip"></div>
 
   <details id="sidePanel" class="panel" open><summary class="panel-title">Controls</summary>
@@ -203,7 +210,7 @@ VIEWER_HTML = """
 </div>
 """
 
-ui.add_head_html("""
+viewer_scripts = """
 <script type="importmap">
     {
       "imports": {
@@ -213,8 +220,12 @@ ui.add_head_html("""
     }
 </script>
 <script type="module" src="js/viewer.js"></script>
-<link rel="stylesheet" href="css/main.css">
-""")
+"""
+bundle = Path(".direnv/bolt-viewer").resolve()
+if (bundle / "viewer.js").is_file():
+    app.add_static_files("/bolt-viewer", bundle, max_cache_age=0)
+    viewer_scripts = '<script defer src="/bolt-viewer/viewer.js"></script>'
+ui.add_head_html(viewer_scripts + '<link rel="stylesheet" href="css/main.css">')
 ui.colors(primary='#555')
 
 selected_traj_dir = ""
